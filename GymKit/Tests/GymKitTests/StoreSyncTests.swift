@@ -488,4 +488,59 @@ import Testing
     await s.syncNow()
     #expect(w.server.log.isEmpty)
   }
+
+  // MARK: gzipped pushes (myGym's sync gateway)
+
+  /// The config requests a sync made (GET /api/config).
+  static func configAsks(_ w: World) -> Int { w.server.log.filter { $0 == "GET /api/config" }.count }
+
+  @Test func theStoreAsksTheServerOnceAndPushesGzipped() async throws {
+    let w = World()
+    w.server.gateway = true
+    w.server.setDoc(S.A, Self.doc(rev: 3))
+    let s = try await w.paired(S.A)
+    await Self.editOffline(s, w, [Sync.setOp("restSec", .num(150))])   // asked while offline: no answer, nothing learnt
+    await s.syncNow()
+    await Self.editOffline(s, w, [Sync.setOp("restSec", .num(120))])
+    await s.syncNow()
+    #expect(Self.configAsks(w) == 1, "\(w.server.log)")
+    #expect(w.server.encodings == [SyncServerTests.packed, SyncServerTests.packed])
+    #expect(w.server.doc(S.A)["restSec"] == .num(120) && s.waiting == 0)
+  }
+
+  @Test func aServerWithoutTheGatewayGetsPlainPushes() async throws {
+    let w = World()
+    w.server.setDoc(S.A, Self.doc(rev: 3))
+    let s = try await w.paired(S.A)
+    await Self.editOffline(s, w, [Sync.setOp("restSec", .num(150))])
+    await s.syncNow()
+    #expect(w.server.encodings == ["identity"])
+    #expect(w.server.doc(S.A)["restSec"] == .num(150) && s.waiting == 0)
+  }
+
+  @Test func nothingToSendAsksNothing() async throws {
+    let w = World()
+    w.server.gateway = true
+    w.server.setDoc(S.A, Self.doc(rev: 3))
+    let s = try await w.paired(S.A)
+    await s.syncNow()
+    #expect(Self.configAsks(w) == 0)
+  }
+
+  @Test func pairingAgainAsksAgain() async throws {
+    let w = World()
+    w.server.gateway = true
+    w.server.setDoc(S.A, Self.doc(rev: 3))
+    let s = try await w.paired(S.A)
+    await Self.editOffline(s, w, [Sync.setOp("restSec", .num(150))])
+    await s.syncNow()
+    s.disconnect()
+    w.server.gateway = false                                          // the server's gateway switched off meanwhile
+    #expect(try await s.pair(address: w.address, code: w.server.code(for: S.A)) == .done)
+    await Self.editOffline(s, w, [Sync.setOp("restSec", .num(120))])
+    await s.syncNow()
+    #expect(Self.configAsks(w) == 2, "\(w.server.log)")
+    #expect(w.server.encodings == [SyncServerTests.packed, "identity"])
+    #expect(w.server.doc(S.A)["restSec"] == .num(120))
+  }
 }

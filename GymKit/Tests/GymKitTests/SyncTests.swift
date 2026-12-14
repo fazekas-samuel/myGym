@@ -112,6 +112,65 @@ import Testing
     #expect(FakeServer.log.contains("GET /api/data"))                        // read before writing, never blind
     #expect(JS.arrayOf(FakeServer.doc["workouts"]).count == 1)
   }
+
+  // MARK: gzipped pushes (myGym's sync gateway, docs/dev/SYNC_SPEED.md in the myGym repo)
+
+  /// What a push goes as on this platform: gzip where Foundation can deflate (Apple's), plain elsewhere.
+  static let packed = Gzip.compress(Data("{}".utf8)) != nil ? "gzip" : "identity"
+
+  @Test func theServerSaysWhetherItTakesGzip() async throws {
+    FakeServer.reset()
+    #expect(await link().acceptsGzip() == false, "upstream's server.js: no `sync` in its config")
+    FakeServer.gateway = true
+    #expect(await link().acceptsGzip() == true)
+    #expect(await link(token: nil).acceptsGzip() == true, "the config is public")
+    let offline = ServerLink(base: Self.base, token: "tok", transport: { _ in throw URLError(.notConnectedToInternet) })
+    #expect(await offline.acceptsGzip() == nil, "no answer is not a no: asked again next time")
+    let proxyPage = ServerLink(base: Self.base, token: "tok", transport: { _ in (Data("<html>bad gateway</html>".utf8), 502) })
+    #expect(await proxyPage.acceptsGzip() == nil)
+  }
+
+  @Test func aPushToTheGatewayGoesGzippedAndLands() async throws {
+    FakeServer.reset()
+    FakeServer.gateway = true
+    FakeServer.doc = ["_rev": .num(4), "_wid": .string("w-4"), "workouts": .array([]), "webOnly": .string("keep me")]
+    var l = link(); l.gzip = true
+    let out = try await Sync.run(l, local: ["_rev": .num(4)], ops: [SyncReplayTests.op])
+    #expect(FakeServer.encodings == [Self.packed])
+    #expect(out.sent == 1 && out.doc["_rev"] == .num(5))
+    #expect(JS.arrayOf(FakeServer.doc["workouts"]).count == 1)
+    #expect(FakeServer.doc["webOnly"] == .string("keep me"))
+  }
+
+  @Test func withoutBeingToldPushesStayPlain() async throws {
+    FakeServer.reset()
+    FakeServer.gateway = true
+    FakeServer.doc = ["_rev": .num(4), "_wid": .string("w-4")]
+    _ = try await Sync.run(link(), local: [:], ops: [SyncReplayTests.op])
+    #expect(FakeServer.encodings == ["identity"])
+  }
+
+  @Test func aServerThatNoLongerTakesGzipGetsThePushPlain() async throws {
+    FakeServer.reset()
+    FakeServer.doc = ["_rev": .num(4), "_wid": .string("w-4"), "workouts": .array([])]
+    var l = link(); l.gzip = true      // learnt before the gateway was switched off
+    let out = try await Sync.run(l, local: [:], ops: [SyncReplayTests.op])
+    #expect(FakeServer.encodings == (Self.packed == "gzip" ? ["gzip", "identity"] : ["identity"]))
+    #expect(out.sent == 1)
+    #expect(JS.arrayOf(FakeServer.doc["workouts"]).count == 1, "once")
+  }
+
+  @Test func aConflictOnAGzippedPushIsStillAConflict() async throws {
+    FakeServer.reset()
+    FakeServer.gateway = true
+    FakeServer.doc = ["_rev": .num(4), "_wid": .string("w-4"), "workouts": .array([])]
+    FakeServer.beforePut = { FakeServer.doc["routines"] = .array([.object(["id": .string("web")])]); FakeServer.bump() }
+    var l = link(); l.gzip = true
+    let out = try await Sync.run(l, local: [:], ops: [SyncReplayTests.op])
+    #expect(FakeServer.log.filter { $0.hasPrefix("PUT") } == ["PUT /api/data base 4 → 409", "PUT /api/data base 5 → 200"])
+    #expect(FakeServer.encodings == [Self.packed, Self.packed])
+    #expect(out.sent == 1 && FakeServer.doc["routines"] == .array([.object(["id": .string("web")])]))
+  }
 }
 
 /// A fake of the parts of api/server.js the phone uses, behind a URLProtocol.
@@ -120,13 +179,18 @@ final class FakeServer: URLProtocol, @unchecked Sendable {
   nonisolated(unsafe) static var log: [String] = []
   nonisolated(unsafe) static var renew: String?
   nonisolated(unsafe) static var beforePut: (() -> Void)?
+  /// myGym's sync gateway in front of the API (api/fork/sync-gateway.js): /api/config says it takes gzipped pushes,
+  /// and it inflates them. Without it, upstream's server.js reads a gzipped body as JSON and refuses it (400).
+  nonisolated(unsafe) static var gateway = false
+  /// Each PUT's Content-Encoding, in order ("identity" when it had none).
+  nonisolated(unsafe) static var encodings: [String] = []
   static let session: URLSession = {
     let c = URLSessionConfiguration.ephemeral
     c.protocolClasses = [FakeServer.self]
     return URLSession(configuration: c)
   }()
 
-  static func reset() { doc = [:]; log = []; renew = nil; beforePut = nil }
+  static func reset() { doc = [:]; log = []; renew = nil; beforePut = nil; gateway = false; encodings = [] }
   static func bump() {
     let rev = JS.number(doc["_rev"]) + 1
     doc["_rev"] = .num(rev); doc["_wid"] = .string("w-\(Int(rev))")
@@ -145,7 +209,10 @@ final class FakeServer: URLProtocol, @unchecked Sendable {
       while s.hasBytesAvailable { let n = s.read(&buf, maxLength: buf.count); if n <= 0 { break }; d.append(buf, count: n) }
       return d
     } ?? r.httpBody ?? Data()
-    let json = (try? JSON(data: body)) ?? .null
+    let encoding = r.value(forHTTPHeaderField: "Content-Encoding")
+    if method == "PUT" { Self.encodings.append(encoding ?? "identity") }
+    let plain = encoding == "gzip" ? (Self.gateway ? gunzipped(body) : nil) : body
+    let json = plain.flatMap { try? JSON(data: $0) } ?? .null
     let authed = r.value(forHTTPHeaderField: "Authorization") == "Bearer tok"
     func reply(_ status: Int, _ obj: JSON) {
       let resp = HTTPURLResponse(url: r.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
@@ -154,6 +221,14 @@ final class FakeServer: URLProtocol, @unchecked Sendable {
       client?.urlProtocolDidFinishLoading(self)
     }
     switch (method, path) {
+    case ("GET", "/api/config"):   // public, as on the real server
+      Self.log.append("GET /api/config")
+      var o: Obj = ["invite_only": .bool(false)]
+      if Self.gateway { o["sync"] = .object(["gzip": .bool(true), "delta": .num(1)]) }
+      reply(200, .object(o))
+    case _ where plain == nil:
+      Self.log.append("\(method) \(path) → 400 (\(Self.gateway ? "invalid gzip body" : "invalid json"))")
+      reply(400, .object(["error": .string(Self.gateway ? "invalid gzip body" : "invalid json")]))
     case ("POST", "/api/pair/redeem"):
       let code = JS.string(json["code"])
       Self.log.append("POST /api/pair/redeem \(code)")

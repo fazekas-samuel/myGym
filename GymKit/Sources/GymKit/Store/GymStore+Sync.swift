@@ -136,6 +136,12 @@ extension GymStore {
           if let fresh = me.token { env.tokens.write(tokenKey(c.server), fresh); link = ServerLink(base: link.base, token: fresh, transport: env.transport) }
           renewed = true
         }
+        if gzipPushes == nil, !ops.isEmpty {
+          let takes = await link.acceptsGzip()
+          guard mine == epoch else { if connection != nil { syncAgain = true }; continue }
+          gzipPushes = takes
+        }
+        link.gzip = gzipPushes ?? false
         let out = try await Sync.run(link, local: doc.raw, ops: ops)
         guard mine == epoch else { if connection != nil { syncAgain = true }; continue }
         // Things went on here while it ran: settle against the document and the log as they are now.
@@ -271,6 +277,7 @@ extension GymStore {
     epoch += 1
     syncState = .idle
     renewed = true
+    gzipPushes = nil
   }
 
   /// Unpairs this phone: the document stays as it is here, the token goes. Changes not sent yet stay queued, with
@@ -285,5 +292,6 @@ extension GymStore {
     syncState = .idle
     lastSynced = nil
     renewed = false
+    gzipPushes = nil
   }
 }

@@ -93,6 +93,9 @@ final class GymStore {
   @ObservationIgnored var syncing = false
   @ObservationIgnored var syncAgain = false
   @ObservationIgnored var renewed = false
+  /// Whether the paired server takes gzipped pushes (ServerLink.acceptsGzip): asked once per connection, before the
+  /// first push; nil until it answers.
+  @ObservationIgnored var gzipPushes: Bool?
   /// Which connection a sync's answer belongs to: every pairing and disconnect moves it on, and an answer for an
   /// older one is dropped (it arrived after the phone was disconnected or paired elsewhere).
   @ObservationIgnored var epoch = 0

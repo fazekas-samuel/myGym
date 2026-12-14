@@ -306,6 +306,8 @@ public struct ServerLink: Sendable {
 
   public let base: URL
   public let token: String?
+  /// Pushes go gzipped (`Content-Encoding: gzip`): only for a server that said it takes them (`acceptsGzip`).
+  public var gzip = false
   let transport: HTTPTransport
 
   public init(base: URL, token: String?, transport: @escaping HTTPTransport) {
@@ -360,11 +362,22 @@ public struct ServerLink: Sendable {
     return state
   }
 
+  /// Whether the server inflates a gzipped push. myGym's sync gateway (api/fork/sync-gateway.js) says so in its
+  /// public /api/config (`sync.gzip`); upstream's server.js, without the gateway, would read the bytes as JSON and
+  /// refuse them. nil when there was no answer (offline, a proxy's page): ask again later.
+  public func acceptsGzip() async -> Bool? {
+    guard let (status, reply) = try? await call("GET", "/api/config"), status == 200, reply.object != nil else { return nil }
+    return reply["sync"]?["gzip"] == .bool(true)
+  }
+
   /// A write over exactly this revision; a 409 carries the server's current document.
   public func push(_ state: Obj, baseRev: Double, baseWid: String?) async throws -> Pushed {
     var body: Obj = ["state": .object(state), "baseRev": .num(baseRev)]
     if let baseWid { body["baseWid"] = .string(baseWid) }
-    let (status, reply) = try await call("PUT", "/api/data", body: .object(body))
+    var (status, reply) = try await call("PUT", "/api/data", body: .object(body), gzip: gzip)
+    // Refused as unreadable (the gateway switched off since the server said it takes gzip): nothing was written, so
+    // the same push goes again, plain.
+    if gzip, status == 400 || status == 415 { (status, reply) = try await call("PUT", "/api/data", body: .object(body)) }
     if status == 409, let s = reply["state"]?.object { return .conflict(s) }
     try check(status)
     // The receipt is what says the write is on the server (api/server.js: { ok, rev, wid }, rev one past the one
@@ -395,12 +408,21 @@ public struct ServerLink: Sendable {
     return d
   }
 
-  func call(_ method: String, _ path: String, body: JSON? = nil) async throws -> (Int, JSON) {
+  func call(_ method: String, _ path: String, body: JSON? = nil, gzip: Bool = false) async throws -> (Int, JSON) {
     var r = URLRequest(url: base.appendingPathComponent(path))
     r.httpMethod = method
     r.timeoutInterval = 30
     if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-    if let body { r.httpBody = body.data(); r.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+    if let body {
+      let plain = body.data()
+      if gzip, let packed = Gzip.compress(plain) {
+        r.httpBody = packed
+        r.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
+      } else {
+        r.httpBody = plain
+      }
+      r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
     let (data, status) = try await transport(r)
     return (status, (try? JSON(data: data)) ?? .null)
   }

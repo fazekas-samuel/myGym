@@ -56,6 +56,8 @@ final class ScriptedServer: @unchecked Sendable {
   private var lose: Set<String> = []
   private var renew: [String: String] = [:]
   private var _down = false
+  private var _gateway = false
+  private var _encodings: [String] = []
   private var issued = 0
   /// Files uploaded to the account (api/server.js GET /api/media/<sha256>), by hash.
   var media: [String: Data] { get { locked { _media } } set { locked { _media = newValue } } }
@@ -68,6 +70,11 @@ final class ScriptedServer: @unchecked Sendable {
   func doc(_ u: User) -> Obj { locked { _docs[u.id] ?? [:] } }
   func setDoc(_ u: User, _ d: Obj) { locked { _docs[u.id] = d } }
   var down: Bool { get { locked { _down } } set { locked { _down = newValue } } }
+  /// myGym's sync gateway in front of the API (api/fork/sync-gateway.js): /api/config says it takes gzipped pushes,
+  /// and it inflates them. Without it, a gzipped body is refused as upstream's server.js refuses it (400).
+  var gateway: Bool { get { locked { _gateway } } set { locked { _gateway = newValue } } }
+  /// Each PUT's Content-Encoding, in order ("identity" when it had none).
+  var encodings: [String] { locked { _encodings } }
   /// A one-time code that pairs a phone with `u`.
   func code(for u: User) -> String { locked { issued += 1; let c = "CODE\(issued)"; codes[c] = u; return c } }
   /// The next request `"METHOD /path"` waits at the gate until the test opens it.
@@ -86,10 +93,16 @@ final class ScriptedServer: @unchecked Sendable {
     let method = r.httpMethod ?? "GET", path = r.url!.path, route = "\(method) \(path)"
     if locked({ _down }) { locked { _log.append("\(route) (offline)") }; throw URLError(.notConnectedToInternet) }
     if let g = locked({ gates.removeValue(forKey: route) }) { await g.pass() }
-    let body = (r.httpBody.flatMap { try? JSON(data: $0) }) ?? .null
+    let encoding = r.value(forHTTPHeaderField: "Content-Encoding")
+    let plain = locked { () -> Data? in
+      if method == "PUT" { _encodings.append(encoding ?? "identity") }
+      return encoding == "gzip" ? (_gateway ? r.httpBody.flatMap(gunzipped) : nil) : r.httpBody
+    }
+    let body = (plain.flatMap { try? JSON(data: $0) }) ?? .null
     let bearer = r.value(forHTTPHeaderField: "Authorization").map { String($0.dropFirst("Bearer ".count)) }
     let (data, status, entry) = locked { () -> (Data, Int, String) in
       if let o = overrides.removeValue(forKey: route) { return (o.0, o.1, "\(route) → \(o.1) (scripted)") }
+      if encoding == "gzip" && plain == nil { let x = reply(400, ["error": .string("invalid json")]); return (x.0, x.1, "\(route) gzip → 400") }
       return respond(method, path, body, bearer)
     }
     let lost = locked { () -> Bool in _log.append(entry); return lose.remove(route) != nil }
@@ -102,6 +115,11 @@ final class ScriptedServer: @unchecked Sendable {
   /// api/server.js, the parts the phone uses. Called under the lock.
   private func respond(_ method: String, _ path: String, _ body: JSON, _ bearer: String?) -> (Data, Int, String) {
     let route = "\(method) \(path)"
+    if route == "GET /api/config" {   // public, as on the real server
+      var o: Obj = ["invite_only": .bool(false)]
+      if _gateway { o["sync"] = .object(["gzip": .bool(true), "delta": .num(1)]) }
+      let r = reply(200, o); return (r.0, r.1, route)
+    }
     if route == "POST /api/pair/redeem" {
       let c = JS.string(body["code"])
       guard let u = codes.removeValue(forKey: c) else { let r = reply(400, ["code": .string("pair-invalid")]); return (r.0, r.1, "\(route) \(c) → 400") }
